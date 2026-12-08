@@ -1,0 +1,84 @@
+# The PHP base image (php-base/Dockerfile; ptbdynamic/platform ADR 0014):
+# built for linux/arm64, scanned (fixable critical or high fails, as the
+# shared build), pushed to ghcr.io/ptbdynamic/php-base and signed with this
+# workflow's identity (cosign keyless).
+#
+# PR: build and scan only. main (a change to php-base/ or this file), daily,
+# or by hand: build, scan, push, sign. Daily, so Debian's fixes reach the
+# moving tag within a day; a tenant build adds only what changed since.
+#
+# Public: this repo is public, so the package is too, and any tenant build
+# pulls it without credentials.
+name: php-base
+
+on:
+  pull_request:
+    paths: [php-base/**, .github/workflows/php-base.yml]
+  push:
+    branches: [main]
+    paths: [php-base/**, .github/workflows/php-base.yml]
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/ptbdynamic/php-base
+  TAG: 8.4-frankenphp1.14
+  COSIGN_VERSION: "3.1.4"
+  COSIGN_SHA256: ade83b7aac62e131cacfe96d958948b2150cc9efec46a570a2649b8e27dedad2 # linux-arm64
+  TRIVY_VERSION: "0.76.2"
+  TRIVY_SHA256: ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c367c3 # Linux-ARM64
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io/ptbdynamic/php-base (main only)
+      id-token: write # cosign keyless (main only)
+    concurrency:
+      group: php-base-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install cosign, trivy
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLo cosign "https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/cosign-linux-arm64"
+          echo "$COSIGN_SHA256  cosign" | sha256sum -c -
+          sudo install -m 0755 cosign /usr/local/bin/cosign
+          curl -fsSLo trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-ARM64.tar.gz"
+          echo "$TRIVY_SHA256  trivy.tgz" | sha256sum -c -
+          tar xzf trivy.tgz trivy && sudo install -m 0755 trivy /usr/local/bin/trivy
+      - name: Build (linux/arm64)
+        run: docker build --pull -t php-base:test php-base
+      - name: Starts as a tenant image runs (user 33, no capabilities)
+        run: |
+          set -euo pipefail
+          docker run --rm --user 33:33 --cap-drop ALL --security-opt no-new-privileges \
+            --entrypoint php php-base:test -m
+          docker run --rm --entrypoint composer php-base:test --version
+      - name: Scan (fixable critical or high fails)
+        run: |
+          trivy image --image-src docker --scanners vuln \
+            --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 php-base:test
+      - name: Push and sign
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          dated="$TAG-$(date -u +%Y%m%d)"
+          docker tag php-base:test "$IMAGE:$TAG"
+          docker tag php-base:test "$IMAGE:$dated"
+          docker push "$IMAGE:$dated"
+          docker push "$IMAGE:$TAG" | tee "$RUNNER_TEMP/push.log"
+          digest=$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' "$RUNNER_TEMP/push.log" | tail -n1)
+          [ -n "$digest" ] || { echo "::error::no digest from the push"; exit 1; }
+          cosign sign --yes "$IMAGE@$digest"
+          echo "### Pushed \`$IMAGE:$TAG\` and \`:$dated\`: \`$digest\`" >>"$GITHUB_STEP_SUMMARY"
