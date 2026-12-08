@@ -31,7 +31,9 @@
 # The first build, while .platform/production.yaml has no image, writes the
 # digest to production.yaml in the same commit: a new tenant's first image
 # goes to production with no promotion PR (ADR 0014). From then on,
-# production changes only through the promotion PR.
+# production changes only through the promotion PR. A tenant with
+# production only (input staging: false) gets no staging.yaml: its first
+# build writes production.yaml, later ones only the promotion branch.
 # Merging the PR "Promote to production" from that branch, which a person
 # opens, deploys the digest staging ran to production, with no rebuild
 # (ADR 0010).
@@ -75,6 +77,10 @@ on:
         description: Audience of that identity (else vars.REGISTRY_TAILSCALE_AUDIENCE)
         type: string
         default: ""
+      staging:
+        description: The tenant has a staging environment (its tenant file's spec.environments). false writes no .platform/staging.yaml
+        type: boolean
+        default: true
 
 permissions: {}
 
@@ -299,6 +305,8 @@ jobs:
           echo "Signed $REF as $SIGNER for $GITHUB_REPOSITORY"
 
       - name: Deploy to staging (write the digest to .platform/staging.yaml)
+        env:
+          STAGING: ${{ inputs.staging }}
         # A top-level "image:" line is replaced, or added, with the commit it
         # was built from as a comment (the promotion step's changelog reads it
         # back). Pushed with the job token, which starts no workflow; the
@@ -308,7 +316,8 @@ jobs:
         # top-level "image:" line, the same commit writes the digest there
         # too, so a new tenant's first image runs in production without a
         # promotion PR. Once production has an image, only the promotion PR
-        # changes it.
+        # changes it. With staging: false, staging.yaml isn't written, so
+        # this step commits only the first deploy.
         run: |
           set -euo pipefail
           file=.platform/staging.yaml
@@ -318,13 +327,16 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           for attempt in 1 2 3; do
             git fetch --quiet origin main && git reset --quiet --hard origin/main
-            mkdir -p .platform && touch "$file"
-            if grep -q '^image:' "$file"; then
-              sed -i "s|^image:.*|$line|" "$file"
-            else
-              printf '%s\n' "$line" >>"$file"
+            mkdir -p .platform
+            if [ "$STAGING" = true ]; then
+              touch "$file"
+              if grep -q '^image:' "$file"; then
+                sed -i "s|^image:.*|$line|" "$file"
+              else
+                printf '%s\n' "$line" >>"$file"
+              fi
+              git add "$file"
             fi
-            git add "$file"
             first=false
             if ! grep -q '^image:' "$prod" 2>/dev/null; then
               first=true
@@ -333,16 +345,22 @@ jobs:
               git add "$prod"
             fi
             if git diff --cached --quiet; then
-              echo "$file already has $REF"; exit 0
+              if [ "$STAGING" = true ]; then echo "$file already has $REF"; else echo "No staging; production changes through the promotion PR"; fi
+              exit 0
             fi
-            if [ "$first" = true ]; then
+            if [ "$first" = true ] && [ "$STAGING" != true ]; then
+              msg="Deploy ${GITHUB_SHA::7} to production, as the first deploy: ${REF##*@}"
+            elif [ "$first" = true ]; then
               msg="Deploy ${GITHUB_SHA::7} to staging and, as the first deploy, production: ${REF##*@}"
             else
               msg="Deploy ${GITHUB_SHA::7} to staging: ${REF##*@}"
             fi
             git commit --quiet -m "$msg"
             if git push --quiet origin HEAD:main; then
-              if [ "$first" = true ]; then
+              if [ "$first" = true ] && [ "$STAGING" != true ]; then
+                echo "Deployed $REF to production (first deploy)"
+                echo "### First deploy: \`${REF##*@}\` to production" >>"$GITHUB_STEP_SUMMARY"
+              elif [ "$first" = true ]; then
                 echo "Deployed $REF to staging and production (first deploy)"
                 echo "### First deploy: \`${REF##*@}\` to staging and production" >>"$GITHUB_STEP_SUMMARY"
               else
@@ -370,9 +388,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          STAGING: ${{ inputs.staging }}
         run: |
           set -euo pipefail
           branch=promote/production
+          done_=$([ "$STAGING" = true ] && echo "Deployed to staging" || echo "Built (no staging)")
           title="Promote to production"
           file=.platform/production.yaml
           repo_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
@@ -414,9 +434,9 @@ jobs:
 
           {
             if [ -n "$open" ]; then
-              echo "### Deployed to staging; [promotion PR]($open) updated"
+              echo "### $done_; [promotion PR]($open) updated"
             else
-              echo "### Deployed to staging; [open the promotion PR]($compare)"
+              echo "### $done_; [open the promotion PR]($compare)"
               echo
               echo "No PR from \`$branch\` is open (the first build, or the first after a promotion). Open it with the title \"$title\"; later builds keep it current. Merging it deploys this digest to production."
             fi
@@ -426,7 +446,7 @@ jobs:
             echo "| Image | \`$REF\` |"
             echo "| Built from | [\`${GITHUB_SHA::7}\`]($repo_url/commit/$GITHUB_SHA) |"
             echo "| Production runs now | \`${current:-nothing yet}\` |"
-            if [ "$GITHUB_REPOSITORY_OWNER" = ptbdynamic ]; then
+            if [ "$GITHUB_REPOSITORY_OWNER" = ptbdynamic ] && [ "$STAGING" = true ]; then
               echo "| Staging | https://${GITHUB_REPOSITORY#*/}-staging-platform.bdynamic.pt |"
             fi
             if [ -n "$from" ]; then
