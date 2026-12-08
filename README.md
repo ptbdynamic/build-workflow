@@ -14,6 +14,8 @@ jobs:
     uses: ptbdynamic/build-workflow/.github/workflows/build.yml@<sha> # v4.1.0
 ```
 
+A tenant with production only (its tenant file's `spec.environments` has no staging) passes `with: {staging: false}`: the build then writes no `.platform/staging.yaml`, its first build deploys to production and later ones keep the promotion branch.
+
 The registry and the cluster accept only images built by this workflow at a SHA listed in the platform's `gitops/shared-build.yaml`, run for the tenant repo's `main`. A copy of these steps, or another ref, builds images the cluster refuses.
 
 Public so that tenant repos in any GitHub owner can call it (GitHub allows calls to a private repo's reusable workflow only from the same organisation). It holds no secrets: it runs as its caller.
