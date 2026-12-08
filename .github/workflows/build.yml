@@ -1,16 +1,20 @@
-# ptbdynamic shared build workflow v4.0.0 (ptbdynamic/build-workflow, .github/workflows/build.yml).
+# ptbdynamic shared build workflow v4.1.0 (ptbdynamic/build-workflow, .github/workflows/build.yml).
 #
 # Every tenant repo's image is built, scanned, signed and deployed by this
 # workflow (ADR 0006 in ptbdynamic/platform). A tenant repo doesn't copy it:
 # its own .github/workflows/build.yml only calls it at a full commit SHA of
 # this repo's main (ptbdynamic/platform templates/tenant-repo/):
 #
-#   uses: ptbdynamic/build-workflow/.github/workflows/build.yml@<sha> # v4.0.0
+#   uses: ptbdynamic/build-workflow/.github/workflows/build.yml@<sha> # v4.1.0
 #
 # This repo is public so that tenant repos in any owner can call it: GitHub
 # lets a repo call a reusable workflow in a private repo only from the same
 # organisation (ptbdynamic/platform #173, M2-Q7 b). v4.0.0 is v3.0.0 moved
-# here from ptbdynamic/platform, plus callers outside ptbdynamic.
+# here from ptbdynamic/platform, plus callers outside ptbdynamic. v4.1.0
+# (ptbdynamic/platform ADR 0014, a tenant serving within 5 minutes of its
+# merge): the first build also deploys to production, the scan runs on the
+# image before it is pushed, and the signature and attestations are made
+# in parallel.
 #
 # The SHAs a tenant may call it at are listed in ptbdynamic/platform
 # gitops/shared-build.yaml. The cluster's admission policies and the
@@ -18,12 +22,16 @@
 # of these steps, or this workflow at any other ref, can neither push to the
 # registry nor run in the cluster.
 #
-# On every push to the caller's main: build the image for linux/arm64, push
-# it to the platform registry by digest, fail on fixable critical or high
-# vulnerabilities, sign it, attach an SPDX SBOM and SLSA v1 provenance as OCI
+# On every push to the caller's main: build the image for linux/arm64, fail
+# on fixable critical or high vulnerabilities, push it to the platform
+# registry by digest, sign it, attach an SPDX SBOM and SLSA v1 provenance as OCI
 # referrers, write the digest to .platform/staging.yaml on the caller's main,
 # which Argo CD deploys to staging, and force-push the branch
 # promote/production with the same digest for .platform/production.yaml.
+# The first build, while .platform/production.yaml has no image, writes the
+# digest to production.yaml in the same commit: a new tenant's first image
+# goes to production with no promotion PR (ADR 0014). From then on,
+# production changes only through the promotion PR.
 # Merging the PR "Promote to production" from that branch, which a person
 # opens, deploys the digest staging ran to production, with no rebuild
 # (ADR 0010).
@@ -210,6 +218,19 @@ jobs:
           docker run --rm --user 33:33 --cap-drop ALL --security-opt no-new-privileges \
             --entrypoint php build-check artisan --version
 
+      - name: Scan (fixable critical or high fails)
+        # The image as built, from the runner's Docker (the same layers the
+        # push sends), before anything reaches the registry: a vulnerable
+        # image is never pushed, and the scan doesn't pull the image back
+        # over the tailnet (that was most of this step's minute before
+        # v4.1.0). The SBOM attached below comes from the same scan.
+        run: |
+          set -euo pipefail
+          trivy image --image-src docker --scanners vuln \
+            --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 build-check
+          trivy image --image-src docker --skip-db-update --scanners vuln \
+            --format spdx-json --output "$RUNNER_TEMP/sbom.spdx.json" build-check
+
       - name: Push by digest
         run: |
           set -euo pipefail
@@ -223,15 +244,6 @@ jobs:
           echo "REF=$ref" >>"$GITHUB_ENV"
           echo "Pushed $ref"
 
-      - name: Scan (fixable critical or high fails)
-        run: |
-          set -euo pipefail
-          . "$RUNNER_TEMP/registry-login.sh" && registry_login
-          trivy image --image-src remote --scanners vuln \
-            --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 "$REF"
-          trivy image --image-src remote --skip-db-update --scanners vuln \
-            --format spdx-json --output "$RUNNER_TEMP/sbom.spdx.json" "$REF"
-
       - name: Sign, attach SBOM and provenance
         # The provenance names what was built (the caller's repo, ref and
         # commit, and the caller's workflow file) and what built it (this
@@ -239,8 +251,6 @@ jobs:
         run: |
           set -euo pipefail
           . "$RUNNER_TEMP/registry-login.sh" && registry_login
-          cosign sign --yes "$REF"
-          cosign attest --yes --type spdxjson --predicate "$RUNNER_TEMP/sbom.spdx.json" "$REF"
           jq -n \
             --arg repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" \
@@ -265,7 +275,20 @@ jobs:
                 metadata: {invocationId: $run, startedOn: $started}
               }
             }' >"$RUNNER_TEMP/provenance.json"
-          cosign attest --yes --type slsaprovenance1 --predicate "$RUNNER_TEMP/provenance.json" "$REF"
+          # The three are independent (each its own Fulcio certificate and
+          # Rekor entry, its own referrer), so they run at once; any failure
+          # fails the step.
+          cosign sign --yes "$REF" >"$RUNNER_TEMP/cosign-sign.log" 2>&1 & sign=$!
+          cosign attest --yes --type spdxjson --predicate "$RUNNER_TEMP/sbom.spdx.json" "$REF" \
+            >"$RUNNER_TEMP/cosign-sbom.log" 2>&1 & sbom=$!
+          cosign attest --yes --type slsaprovenance1 --predicate "$RUNNER_TEMP/provenance.json" "$REF" \
+            >"$RUNNER_TEMP/cosign-provenance.log" 2>&1 & prov=$!
+          failed=0
+          for job in sign:$sign sbom:$sbom provenance:$prov; do
+            if ! wait "${job#*:}"; then echo "::error::cosign ${job%%:*} failed"; failed=1; fi
+            cat "$RUNNER_TEMP/cosign-${job%%:*}.log"
+          done
+          [ "$failed" = 0 ]
           # What the cluster checks (ptbdynamic/platform
           # gitops/platform/kyverno/policies/): this
           # workflow at its SHA, called by this repo's main.
@@ -280,9 +303,16 @@ jobs:
         # was built from as a comment (the promotion step's changelog reads it
         # back). Pushed with the job token, which starts no workflow; the
         # caller's paths-ignore covers it as well.
+        #
+        # The first deploy (ADR 0014): while .platform/production.yaml has no
+        # top-level "image:" line, the same commit writes the digest there
+        # too, so a new tenant's first image runs in production without a
+        # promotion PR. Once production has an image, only the promotion PR
+        # changes it.
         run: |
           set -euo pipefail
           file=.platform/staging.yaml
+          prod=.platform/production.yaml
           line="image: $REF # built from $GITHUB_SHA"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -295,12 +325,30 @@ jobs:
               printf '%s\n' "$line" >>"$file"
             fi
             git add "$file"
+            first=false
+            if ! grep -q '^image:' "$prod" 2>/dev/null; then
+              first=true
+              touch "$prod"
+              printf '%s\n' "$line" >>"$prod"
+              git add "$prod"
+            fi
             if git diff --cached --quiet; then
               echo "$file already has $REF"; exit 0
             fi
-            git commit --quiet -m "Deploy ${GITHUB_SHA::7} to staging: ${REF##*@}"
+            if [ "$first" = true ]; then
+              msg="Deploy ${GITHUB_SHA::7} to staging and, as the first deploy, production: ${REF##*@}"
+            else
+              msg="Deploy ${GITHUB_SHA::7} to staging: ${REF##*@}"
+            fi
+            git commit --quiet -m "$msg"
             if git push --quiet origin HEAD:main; then
-              echo "Deployed $REF to staging"; exit 0
+              if [ "$first" = true ]; then
+                echo "Deployed $REF to staging and production (first deploy)"
+                echo "### First deploy: \`${REF##*@}\` to staging and production" >>"$GITHUB_STEP_SUMMARY"
+              else
+                echo "Deployed $REF to staging"
+              fi
+              exit 0
             fi
             echo "main moved, retrying ($attempt)"
           done
