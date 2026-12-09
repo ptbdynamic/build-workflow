@@ -8,7 +8,7 @@
 # Debian's security fixes applied when it is built; headers and compilers
 # purged (they carry most of the CVEs); Composer at /usr/bin/composer.
 #
-# Published as ghcr.io/ptbdynamic/php-base:<php>-frankenphp<version> (moving,
+# Published as registry.tail7d447d.ts.net/platform/php-base:<php>-frankenphp<version> (moving,
 # rebuilt daily) and the same tag with -<YYYYMMDD> (fixed), signed with
 # cosign by .github/workflows/php-base.yml. Base images pinned by digest:
 # bump the tag and the digest together.
