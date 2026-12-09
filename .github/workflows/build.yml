@@ -1,11 +1,11 @@
-# ptbdynamic shared build workflow v4.1.0 (ptbdynamic/build-workflow, .github/workflows/build.yml).
+# ptbdynamic shared build workflow v4.3.0 (ptbdynamic/build-workflow, .github/workflows/build.yml).
 #
 # Every tenant repo's image is built, scanned, signed and deployed by this
 # workflow (ADR 0006 in ptbdynamic/platform). A tenant repo doesn't copy it:
 # its own .github/workflows/build.yml only calls it at a full commit SHA of
 # this repo's main (ptbdynamic/platform templates/tenant-repo/):
 #
-#   uses: ptbdynamic/build-workflow/.github/workflows/build.yml@<sha> # v4.1.0
+#   uses: ptbdynamic/build-workflow/.github/workflows/build.yml@<sha> # v4.3.0
 #
 # This repo is public so that tenant repos in any owner can call it: GitHub
 # lets a repo call a reusable workflow in a private repo only from the same
@@ -14,7 +14,9 @@
 # (ptbdynamic/platform ADR 0014, a tenant serving within 5 minutes of its
 # merge): the first build also deploys to production, the scan runs on the
 # image before it is pushed, and the signature and attestations are made
-# in parallel.
+# in parallel. v4.3.0: the build is logged in to the platform registry, so a
+# Dockerfile can start FROM the platform's PHP base image there
+# (registry.tail7d447d.ts.net/platform/php-base, built by php-base.yml).
 #
 # The SHAs a tenant may call it at are listed in ptbdynamic/platform
 # gitops/shared-build.yaml. The cluster's admission policies and the
@@ -202,8 +204,15 @@ jobs:
       - name: Build (linux/arm64, OCI layout)
         # OCI media types: the registry accepts nothing else. No BuildKit
         # attestations: the SBOM and provenance are attached below, signed.
+        # Logged in to the registry, for a FROM there (the platform's PHP
+        # base image, platform/php-base, which every build this registry
+        # accepts may read). registry_login points DOCKER_CONFIG elsewhere,
+        # and buildx keeps its builders under DOCKER_CONFIG, so BUILDX_CONFIG
+        # keeps the builder setup-buildx-action made.
         run: |
           set -euo pipefail
+          export BUILDX_CONFIG="${BUILDX_CONFIG:-$HOME/.docker/buildx}"
+          . "$RUNNER_TEMP/registry-login.sh" && registry_login
           docker buildx build \
             --platform linux/arm64 \
             --provenance=false --sbom=false \
