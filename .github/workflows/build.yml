@@ -1,11 +1,11 @@
-# ptbdynamic shared build workflow v4.3.0 (ptbdynamic/build-workflow, .github/workflows/build.yml).
+# ptbdynamic shared build workflow v4.3.1 (ptbdynamic/build-workflow, .github/workflows/build.yml).
 #
 # Every tenant repo's image is built, scanned, signed and deployed by this
 # workflow (ADR 0006 in ptbdynamic/platform). A tenant repo doesn't copy it:
 # its own .github/workflows/build.yml only calls it at a full commit SHA of
 # this repo's main (ptbdynamic/platform templates/tenant-repo/):
 #
-#   uses: ptbdynamic/build-workflow/.github/workflows/build.yml@<sha> # v4.3.0
+#   uses: ptbdynamic/build-workflow/.github/workflows/build.yml@<sha> # v4.3.1
 #
 # This repo is public so that tenant repos in any owner can call it: GitHub
 # lets a repo call a reusable workflow in a private repo only from the same
@@ -17,6 +17,9 @@
 # in parallel. v4.3.0: the build is logged in to the platform registry, so a
 # Dockerfile can start FROM the platform's PHP base image there
 # (registry.tail7d447d.ts.net/platform/php-base, built by php-base.yml).
+# v4.3.1: BuildKit reaches the registry too (host network, the registry's
+# tailnet address in /etc/hosts): its container used the cloud resolver,
+# which can't resolve tailnet names.
 #
 # The SHAs a tenant may call it at are listed in ptbdynamic/platform
 # gitops/shared-build.yaml. The cluster's admission policies and the
@@ -199,7 +202,26 @@ jobs:
           version: ${{ env.TAILSCALE_VERSION }}
           ping: ${{ env.REGISTRY }}
 
+      # BuildKit runs in its own container, which resolves names with the
+      # cloud's resolver, not the tailnet's (MagicDNS answers on the host
+      # only): a FROM in the registry failed with "no such host". So the
+      # builder shares the host's network (and with it the host's
+      # /etc/hosts and the route to the tailnet), and the registry's
+      # tailnet address goes into /etc/hosts.
+      - name: Registry address for the builder
+        run: |
+          set -euo pipefail
+          ip=$(getent ahostsv4 "$REGISTRY" | awk 'NR == 1 {print $1}')
+          if [ -z "$ip" ]; then
+            echo "::error::$REGISTRY doesn't resolve on the runner"
+            exit 1
+          fi
+          echo "$ip $REGISTRY" | sudo tee -a /etc/hosts >/dev/null
+          echo "$REGISTRY: $ip"
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: network=host
 
       - name: Build (linux/arm64, OCI layout)
         # OCI media types: the registry accepts nothing else. No BuildKit
