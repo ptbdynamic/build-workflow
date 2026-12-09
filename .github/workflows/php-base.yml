@@ -45,7 +45,7 @@ env:
 
 jobs:
   image:
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ vars.CI_RUNNER_ARM || 'ubicloud-standard-2-arm-ubuntu-2404' }}
     timeout-minutes: 30
     permissions:
       contents: read
