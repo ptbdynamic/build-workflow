@@ -11,7 +11,7 @@ jobs:
       contents: write
       pull-requests: read
       id-token: write
-    uses: ptbdynamic/build-workflow/.github/workflows/build.yml@<sha> # v4.3.0
+    uses: ptbdynamic/build-workflow/.github/workflows/build.yml@<sha> # v4.3.1
 ```
 
 A tenant with production only (its tenant file's `spec.environments` has no staging) passes `with: {staging: false}`: the build then writes no `.platform/staging.yaml`, its first build deploys to production and later ones keep the promotion branch.
